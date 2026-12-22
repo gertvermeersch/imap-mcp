@@ -17,17 +17,24 @@ Every tool except `list_mailboxes` takes a `mailbox` id. With one mailbox config
 | `list_mailboxes` | Lists the mailboxes, what this connection was granted in each, and each one's sending policy |
 | `list_folders` | Lists readable folders and their special-use roles |
 | `search_messages` | Filters by date, sender, recipient, subject, body text, unread; returns summaries newest first |
-| `get_message` | Selected headers, plain-text body (HTML converted), attachment metadata |
+| `get_message` | Selected headers, plain-text body (HTML converted), attachment list with part numbers |
+| `get_attachment` | Reads one attachment: text files, the text of PDFs, and PNG/JPEG/GIF/WebP images |
 | `get_thread` | Conversation summaries in the selected folder, capped at `MAX_SEARCH_RESULTS`, threaded on `Message-ID`/`References` |
+| `reply_to_message` | Saves a reply to Drafts with recipients, subject, threading and quote filled in; optional reply-all (`mail:draft`) |
+| `update_draft` | Changes the recipients, subject or text of a draft, keeping the rest (`mail:draft`) |
 | `create_draft` | Composes and saves to Drafts, optionally threaded onto a reply (`mail:draft`) |
 | `mark_messages` | Marks messages read/unread and flags/unflags them; reports the resulting state (`mail:mark`) |
 | `move_messages` | Moves messages to another existing folder; reports old → new UIDs (`mail:move`) |
 | `send_draft` | Sends a message that is already in that mailbox's Drafts folder, then files it in Sent (`mail:send`) |
 
-**Sending only ever happens through `send_draft`**, and only for mailboxes whose entry in `mailboxes.yml` lists `send` (see [Sending](#sending)). There is no tool that composes and sends in one step. Claude writes the message with `create_draft`, and it sits in Drafts where a human can read, edit or delete it. `send_draft` then sends whatever is in Drafts at that moment.
-Nothing is permanently removed, with one exception. Once a draft has been sent, `send_draft` attempts to file it in Sent and remove it from Drafts (cleanup is attempted even if filing fails). It removes the draft with `UID EXPUNGE`, which touches only that UID. On a server without UIDPLUS it only flags the draft `\Deleted` and never expunges. No other tool issues `EXPUNGE` or a delete. Moving a message into a Trash folder is still a move, so keep Trash out of the folder allowlist if that is a concern. Reading a message takes a read-only mailbox lock, so triage never marks anything `\Seen`. `mark_messages` changes read/flag state; sending also sets flags when filing and retiring a draft. Only `mark_messages`, `move_messages` and `send_draft` take a read-write lock.
+**Sending only ever happens through `send_draft`**, and only for mailboxes whose entry in `mailboxes.yml` lists `send` (see [Sending](#sending)). There is no tool that composes and sends in one step. Claude writes the message with `create_draft` or `reply_to_message`, and it sits in Drafts where a human can read, edit or delete it. `send_draft` then sends whatever is in Drafts at that moment.
+Nothing is permanently removed, with one exception: a draft that was sent, or that `update_draft` replaced. Once a draft has been sent, `send_draft` attempts to file it in Sent and remove it from Drafts (cleanup is attempted even if filing fails). It removes the draft with `UID EXPUNGE`, which touches only that UID. On a server without UIDPLUS it only flags the draft `\Deleted` and never expunges. `update_draft` removes the old version the same way, only after the new one is saved, and only if the message carries the `\Draft` flag. No other tool issues `EXPUNGE` or a delete. Moving a message into a Trash folder is still a move, so keep Trash out of the folder allowlist if that is a concern. Reading a message takes a read-only mailbox lock, so triage never marks anything `\Seen`. `mark_messages` changes read/flag state; sending also sets flags when filing and retiring a draft. Only `mark_messages`, `move_messages`, `update_draft` and `send_draft` take a read-write lock.
 
 Both batch tools take at most `MAX_SEARCH_RESULTS` UIDs per call. UIDs that don't exist are returned in `notFound` instead of failing the batch. `move_messages` needs both folders to be allowed, and the destination must already exist — it will not create one. UIDs change on a move; the new UID is reported when the server supports UIDPLUS.
+
+`get_attachment` takes a part number from `get_message`. It refuses files over `MAX_ATTACHMENT_BYTES` (10 MB by default), and images over 3.75 MB. Long text comes in pieces of `MAX_BODY_CHARS`. Word and Excel files, archives and scanned PDFs without a text layer are refused with the reason. PDFs are parsed in a worker thread with a 20-second and 256 MB heap limit, so a hostile file can't hang the server.
+
+`update_draft` saves a new version and removes the old one, because IMAP messages can't be edited; the UID changes. Attachments, Bcc and threading carry over. An HTML body is kept unless the text is replaced, in which case the draft becomes plain text and the result says so. Signed or encrypted drafts, and drafts with another message embedded inline, are refused.
 
 Switches that tighten it further:
 
@@ -216,13 +223,21 @@ npm run build && npm run test:auth
 
 93 checks; all should pass.
 
-`test/body-parts.mjs` unit-tests the structure walks behind `get_message` — which body part to render, which nodes are attachments, and how `References` is parsed — against BODYSTRUCTURE fixtures. No server at all:
+`test/attachments-drafts.mjs` runs `get_attachment`, `reply_to_message` and `update_draft` against its own GreenMail on port 3943, so it can run alongside the smoke test. It needs Docker or `GREENMAIL_JAR` too:
+
+```bash
+npm run build && npm run test:drafts
+```
+
+29 checks; all should pass.
+
+`test/body-parts.mjs` unit-tests the reply rules (recipients, subject, quoting) and the structure walks behind `get_message` — which body part to render, which nodes are attachments, and how `References` is parsed — against BODYSTRUCTURE fixtures. No server at all:
 
 ```bash
 npm run build && npm run test:body
 ```
 
-24 checks; all should pass. The `References` cases assert byte-for-byte agreement with what `mailparser` produced from the full source, because threading depends on that format not shifting.
+32 checks; all should pass. The `References` cases assert byte-for-byte agreement with what `mailparser` produced from the full source, because threading depends on that format not shifting.
 
 Two behaviours the tests pinned down, worth knowing if you extend the search tool:
 

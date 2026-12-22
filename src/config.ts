@@ -98,6 +98,8 @@ const schema = z.object({
   MAX_SEARCH_RESULTS: z.coerce.number().int().positive().max(200).default(50),
   /** Truncate message bodies to this many characters before returning them. */
   MAX_BODY_CHARS: z.coerce.number().int().positive().default(20000),
+  /** Largest attachment get_attachment will download, in decoded bytes. */
+  MAX_ATTACHMENT_BYTES: z.coerce.number().int().positive().default(10 * 1024 * 1024),
   /**
    * Comma-separated folders the server may read. Empty means all folders.
    * Anything not listed is invisible to the tools.
@@ -111,7 +113,7 @@ const schema = z.object({
         .map((s) => s.trim())
         .filter(Boolean)
     ),
-  /** Set false to remove create_draft and make the server strictly read-only. */
+  /** Set false to remove create_draft, reply_to_message and update_draft and make the server strictly read-only. */
   ENABLE_DRAFTS: z
     .string()
     .default('true')

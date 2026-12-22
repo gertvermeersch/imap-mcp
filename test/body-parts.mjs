@@ -15,6 +15,7 @@
  */
 import { simpleParser } from 'mailparser';
 import { Mailbox } from '../dist/imap/mailbox.js';
+import { quoteReply, replyRecipients, replySubject } from '../dist/imap/reply.js';
 
 let passed = 0;
 let failed = 0;
@@ -165,10 +166,15 @@ check('base64 size is reported decoded, not encoded',
   pdf[0]?.sizeBytes === Math.floor((1_400_000 * 3) / 4), String(pdf[0]?.sizeBytes));
 
 const nestedAttachments = attachments(nested);
-check('inline images are not listed as attachments', nestedAttachments.length === 1,
+check('inline images are listed, marked inline, and body text is not',
+  eq(nestedAttachments.map((a) => [a.part, a.inline]), [['1.2', true], ['2', undefined]]),
   JSON.stringify(nestedAttachments));
 check('a filename falls back to the content-type name parameter',
-  nestedAttachments[0]?.filename === 'legacy-name.zip', JSON.stringify(nestedAttachments[0]));
+  nestedAttachments[1]?.filename === 'legacy-name.zip', JSON.stringify(nestedAttachments[1]));
+check('an embedded message is listed, its body text is not',
+  eq(attachments(forwarded).map((a) => a.part), ['2']), JSON.stringify(attachments(forwarded)));
+check('a message that is nothing but a file is part 1',
+  attachments({ type: 'application/pdf', encoding: 'base64', size: 400 })[0]?.part === '1');
 check('a message with no attachments reports none', attachments(alternative).length === 0);
 check('an empty structure reports none', attachments(undefined).length === 0);
 
@@ -220,6 +226,26 @@ check('the header name is matched case-insensitively',
 check('an absent header block yields no references', eq(mailbox.parseReferences(undefined), []));
 check('in-reply-to alone does not become a reference',
   eq(references('In-Reply-To: <a@example.com>\r\n'), []));
+
+console.log('\nreplies');
+const a = (address, name) => ({ address, ...(name ? { name } : {}) });
+const src = { from: [a('ilse@k.test')], replyTo: [], to: [a('Me@x.test'), a('bob@k.test')], cc: [a('ILSE@k.test'), a('cc@k.test')] };
+const who = (r) => [r.to.map((x) => x.address), r.cc.map((x) => x.address)];
+check('a reply goes to the sender only', eq(who(replyRecipients(src, 'me@x.test', false)), [['ilse@k.test'], []]));
+check('reply-all adds the others once, without this mailbox',
+  eq(who(replyRecipients(src, 'me@x.test', true)), [['ilse@k.test'], ['bob@k.test', 'cc@k.test']]),
+  JSON.stringify(replyRecipients(src, 'me@x.test', true)));
+check('Reply-To wins over From',
+  eq(who(replyRecipients({ ...src, replyTo: [a('desk@k.test')] }, 'me@x.test', false)), [['desk@k.test'], []]));
+check('replying to an own message goes to its recipients',
+  eq(who(replyRecipients({ from: [a('me@x.test')], replyTo: [a('me@x.test')], to: [a('bob@k.test')], cc: [a('cc@k.test')] }, 'me@x.test', true)),
+    [['bob@k.test'], ['cc@k.test']]));
+check('Re: is added once', replySubject('Offerte') === 'Re: Offerte' && replySubject('RE: Offerte') === 'RE: Offerte' &&
+  replySubject('Antw: Offerte') === 'Antw: Offerte' && replySubject('Resultaten') === 'Re: Resultaten');
+check('the original is quoted, deeper for older quotes',
+  quoteReply('Ja.', { from: 'Ilse', date: '2026-12-01T13:03:00.000Z', body: 'Akkoord?\n\n> ouder' }) ===
+    'Ja.\n\nOn Tue, 01 Dec 2026 13:03 UTC, Ilse wrote:\n> Akkoord?\n>\n>> ouder\n',
+  quoteReply('Ja.', { from: 'Ilse', date: '2026-12-01T13:03:00.000Z', body: 'Akkoord?\n\n> ouder' }));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length > 0) {

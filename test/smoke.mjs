@@ -420,13 +420,16 @@ try {
     JSON.stringify(toolNames) ===
       JSON.stringify([
         'create_draft',
+        'get_attachment',
         'get_message',
         'get_thread',
         'list_folders',
         'list_mailboxes',
         'mark_messages',
         'move_messages',
-        'search_messages'
+        'reply_to_message',
+        'search_messages',
+        'update_draft'
       ]),
     toolNames.join(', ')
   );

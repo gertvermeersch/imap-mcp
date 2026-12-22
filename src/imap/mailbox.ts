@@ -1,8 +1,10 @@
 import type { ImapFlow } from 'imapflow';
-import { simpleParser } from 'mailparser';
+import { simpleParser, type AddressObject } from 'mailparser';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { Config, MailboxConfig } from '../config.js';
+import { readAttachment, UnreadableAttachment, type ReadableAttachment } from './attachment.js';
 import type { ImapConnection } from './client.js';
+import { quoteReply, replyRecipients, replySubject, type Address } from './reply.js';
 
 export interface MessageSummary {
   mailbox: string;
@@ -27,7 +29,25 @@ export interface MessageDetail extends MessageSummary {
   references: string[];
   body: string;
   bodyTruncated: boolean;
-  attachments: Array<{ filename: string | undefined; contentType: string; sizeBytes: number }>;
+  attachments: AttachmentInfo[];
+}
+
+export interface AttachmentInfo {
+  /** IMAP part number, what get_attachment takes. Absent only when the MIME was too broken to address. */
+  part?: string;
+  filename: string | undefined;
+  contentType: string;
+  sizeBytes: number;
+  /** Shown in the body rather than offered as a file, e.g. a pasted screenshot or a logo. */
+  inline?: true;
+}
+
+export interface SavedDraft {
+  folder: string;
+  uid: number | undefined;
+  to: string[];
+  cc: string[];
+  subject: string;
 }
 
 /** A text part chosen out of BODYSTRUCTURE, addressed by its IMAP part number. */
@@ -58,6 +78,19 @@ function addressText(a: unknown): string | undefined {
     .filter(Boolean);
   return parts.length > 0 ? parts.join(', ') : undefined;
 }
+
+/** Envelope addresses, without the entries that carry no address (group syntax). */
+function envelopeAddresses(list: Array<{ name?: string; address?: string }> | undefined): Address[] {
+  return (list ?? []).flatMap((a) => (a.address ? [{ name: a.name ?? '', address: a.address }] : []));
+}
+
+/** The same for a header mailparser read, with groups flattened into their members. */
+function headerAddresses(field: AddressObject | AddressObject[] | undefined): Address[] {
+  const objects = Array.isArray(field) ? field : field ? [field] : [];
+  return objects.flatMap((o) => o.value.flatMap((a) => envelopeAddresses(a.group ?? [a])));
+}
+
+const showAddress = (a: Address): string => (a.name ? `${a.name} <${a.address}>` : a.address);
 
 export class Mailbox {
   constructor(
@@ -148,7 +181,12 @@ export class Mailbox {
    * envelope, structure and threading headers first, then only the text part
    * the structure points at. A 25 MB message with a 3 kB body costs 3 kB.
    */
-  async getMessage(folder0: string, uid: number): Promise<MessageDetail> {
+  async getMessage(folder: string, uid: number): Promise<MessageDetail> {
+    return (await this.fetchMessage(folder, uid)).detail;
+  }
+
+  /** getMessage, plus the envelope with its addresses still structured. */
+  private async fetchMessage(folder0: string, uid: number): Promise<{ detail: MessageDetail; envelope: any }> {
     const folder = this.assertAllowed(folder0);
     return this.conn.withFolder(folder, true, async (client) => {
       const msg = await client.fetchOne(
@@ -177,7 +215,9 @@ export class Mailbox {
       const bodyTruncated = overCap || rendered.truncated;
       const text = overCap ? rendered.text.slice(0, this.cfg.MAX_BODY_CHARS) : rendered.text;
 
-      return {
+      // The structure's list carries part numbers, so it wins over the parser's.
+      const listed = this.collectAttachments(msg.bodyStructure);
+      const detail: MessageDetail = {
         ...this.toSummary(folder, msg),
         cc: addressText(msg.envelope?.cc),
         replyTo: addressText(msg.envelope?.replyTo),
@@ -185,9 +225,58 @@ export class Mailbox {
         references: this.parseReferences(msg.headers),
         body: bodyTruncated ? `${text}\n\n[truncated]` : text,
         bodyTruncated,
-        attachments: rendered.attachments ?? this.collectAttachments(msg.bodyStructure)
+        attachments: listed.length > 0 ? listed : (rendered.attachments ?? [])
       };
+      return { detail, envelope: msg.envelope };
     });
+  }
+
+  /**
+   * Downloads one attachment, by the part number get_message lists it under,
+   * and turns it into text or an image. Only listed parts can be named, and the
+   * size cap holds on the wire too, since the structure's size is only a claim.
+   */
+  async getAttachment(
+    folder0: string,
+    uid: number,
+    part: string
+  ): Promise<{ info: AttachmentInfo; bytes: Buffer; content: ReadableAttachment }> {
+    const folder = this.assertAllowed(folder0);
+    const max = this.cfg.MAX_ATTACHMENT_BYTES;
+    const tooLarge = (size: string) =>
+      new MailboxError(`Attachment ${part} is ${size} bytes; the limit is ${max} (MAX_ATTACHMENT_BYTES)`);
+
+    const { info, bytes, charset } = await this.conn.withFolder(folder, true, async (client) => {
+      const msg = await client.fetchOne(String(uid), { uid: true, bodyStructure: true }, { uid: true });
+      if (!msg) throw new MailboxError(`No message with UID ${uid} in "${folder}"`);
+      const all = this.collectAttachments(msg.bodyStructure);
+      const info = all.find((a) => a.part === part);
+      if (!info) {
+        const have = all.map((a) => `${a.part} (${a.filename ?? a.contentType})`).join(', ');
+        throw new MailboxError(`Message ${uid} has no attachment with part "${part}". It has: ${have || 'none'}`);
+      }
+      // The estimate counts base64 line breaks, so leave it some slack.
+      if (info.sizeBytes > max * 1.05) throw tooLarge(`about ${info.sizeBytes}`);
+
+      const { content, meta } = await client.download(String(uid), part, {
+        uid: true,
+        maxBytes: max + 1,
+        chunkSize: 1024 * 1024
+      });
+      const chunks: Buffer[] = [];
+      for await (const chunk of content ?? []) chunks.push(Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      if (bytes.length > max) throw tooLarge(`over ${max}`);
+      return { info: { ...info, sizeBytes: bytes.length }, bytes, charset: meta?.charset };
+    });
+
+    // Outside the folder lock: a slow PDF must not hold up the mailbox.
+    try {
+      return { info, bytes, content: await readAttachment(bytes, { ...info, charset }) };
+    } catch (err) {
+      if (err instanceof UnreadableAttachment) throw new MailboxError(`${info.filename ?? part}: ${err.message}`);
+      throw err;
+    }
   }
 
   /**
@@ -238,39 +327,169 @@ export class Mailbox {
     body: string;
     inReplyToUid?: number;
     inReplyToFolder?: string;
-  }): Promise<{ folder: string; uid: number | undefined; subject: string }> {
-    const drafts = this.assertAllowed(this.box.draftsFolder);
-
-    let inReplyTo: string | undefined;
-    let references: string | undefined;
+  }): Promise<SavedDraft> {
+    let threading = {};
     if (params.inReplyToUid !== undefined) {
-      const src = await this.getMessage(
-        params.inReplyToFolder ?? 'INBOX',
-        params.inReplyToUid
-      );
-      inReplyTo = src.messageId;
-      references = [...src.references, src.messageId].filter(Boolean).join(' ');
+      threading = this.threadingFor(await this.getMessage(params.inReplyToFolder ?? 'INBOX', params.inReplyToUid));
     }
-
-    const composer = new MailComposer({
+    return this.saveDraft({
       from: this.fromHeader(),
       to: params.to,
-      ...(params.cc?.length ? { cc: params.cc } : {}),
+      cc: params.cc ?? [],
       subject: params.subject,
       text: params.body,
-      ...(inReplyTo ? { inReplyTo } : {}),
-      ...(references ? { references } : {})
+      ...threading
+    });
+  }
+
+  /**
+   * Saves a reply as a draft, working out recipients, subject, threading and
+   * the quoted original from the message itself.
+   */
+  async createReply(params: {
+    folder: string;
+    uid: number;
+    body: string;
+    replyAll?: boolean;
+    quote?: boolean;
+  }): Promise<SavedDraft> {
+    const { detail, envelope } = await this.fetchMessage(params.folder, params.uid);
+    const { to, cc } = replyRecipients(
+      {
+        from: envelopeAddresses(envelope?.from),
+        replyTo: envelopeAddresses(envelope?.replyTo),
+        to: envelopeAddresses(envelope?.to),
+        cc: envelopeAddresses(envelope?.cc)
+      },
+      this.box.address,
+      params.replyAll ?? false
+    );
+    if (to.length === 0) {
+      throw new MailboxError(`Message ${params.uid} has no address to reply to; use create_draft with explicit recipients`);
+    }
+    return this.saveDraft({
+      from: this.fromHeader(),
+      to,
+      cc,
+      subject: replySubject(detail.subject),
+      text: params.quote === false ? params.body : quoteReply(params.body, detail),
+      ...this.threadingFor(detail)
+    });
+  }
+
+  /**
+   * Changes a draft. IMAP messages cannot be edited, so this saves a new version
+   * and only then takes the old one out, the way mail clients do. What is not
+   * being changed carries over: Bcc, threading, attachments, and an HTML body
+   * unless the text is replaced.
+   */
+  async updateDraft(params: {
+    uid: number;
+    to?: string[];
+    cc?: string[];
+    subject?: string;
+    body?: string;
+  }): Promise<SavedDraft & { bcc: string[]; attachments: string[]; replacedUid: number; warnings?: string[] }> {
+    if ([params.to, params.cc, params.subject, params.body].every((v) => v === undefined)) {
+      throw new MailboxError('Nothing to change: pass to, cc, subject and/or body.');
+    }
+    const { folder, source, isDraft } = await this.loadDraft(params.uid);
+    // Real mail can be filed in the Drafts folder too, and replacing deletes.
+    if (!isDraft) {
+      throw new MailboxError(`Message ${params.uid} in "${folder}" is not flagged as a draft, so it will not be replaced`);
+    }
+    const old = await simpleParser(source, {
+      skipHtmlToText: true,
+      skipTextToHtml: true,
+      skipImageLinks: true
+    });
+    const type = (old.headers.get('content-type') as { value?: string } | undefined)?.value ?? '';
+    if (/^multipart\/(signed|encrypted)$/i.test(type)) {
+      throw new MailboxError(`Draft ${params.uid} is signed or encrypted; edit it in the mail client that wrote it`);
+    }
+    // The parser folds an inline embedded message into the body text, which
+    // would mangle the draft on the way back out.
+    const embeds = /^content-type:\s*message\//im.test(source.toString('latin1'));
+    if (embeds && !old.attachments.some((a) => a.contentType.startsWith('message/'))) {
+      throw new MailboxError(`Draft ${params.uid} has another message embedded in it; edit it in a mail client`);
+    }
+
+    const newBody = params.body !== undefined;
+    const warnings: string[] = [];
+    if (newBody && old.html) warnings.push('The draft had a formatted (HTML) body; it is now plain text.');
+
+    const to = params.to ?? headerAddresses(old.to);
+    const cc = params.cc ?? headerAddresses(old.cc);
+    const bcc = headerAddresses(old.bcc);
+    const from = headerAddresses(old.from);
+    const replyTo = headerAddresses(old.replyTo);
+    const references = [old.references ?? []].flat().join(' ');
+    const saved = await this.saveDraft({
+      from: from[0] ?? this.fromHeader(),
+      to,
+      cc,
+      bcc,
+      ...(replyTo.length > 0 ? { replyTo } : {}),
+      subject: params.subject ?? old.subject ?? '',
+      text: newBody ? params.body : old.text,
+      ...(!newBody && old.html ? { html: old.html } : {}),
+      ...(old.inReplyTo ? { inReplyTo: old.inReplyTo } : {}),
+      ...(references ? { references } : {}),
+      attachments: old.attachments.map((a) => {
+        const charset = (a.headers?.get('content-type') as { params?: { charset?: string } } | undefined)?.params?.charset;
+        // Without the HTML that showed it, an embedded image becomes a plain attachment.
+        const embedded = !newBody && a.cid;
+        return {
+          filename: a.filename ?? false,
+          content: a.content,
+          contentType: charset ? `${a.contentType}; charset=${charset}` : a.contentType,
+          contentDisposition: embedded && a.contentDisposition === 'inline' ? 'inline' : 'attachment',
+          ...(embedded ? { cid: a.cid } : {})
+        };
+      })
     });
 
+    // The new version is saved. Failing now would invite a retry and a third
+    // copy, so a leftover old version is reported instead.
+    try {
+      await this.retireDraft(params.uid);
+    } catch (err) {
+      warnings.push(`Saved, but the old version (UID ${params.uid}) is still in ${folder}: ${(err as Error).message}`);
+    }
+    return {
+      ...saved,
+      bcc: bcc.map(showAddress),
+      attachments: old.attachments.map((a) => a.filename ?? a.contentType),
+      replacedUid: params.uid,
+      ...(warnings.length > 0 ? { warnings } : {})
+    };
+  }
+
+  /** The headers that thread an answer onto a message. */
+  private threadingFor(src: MessageDetail): { inReplyTo?: string; references?: string } {
+    const references = [...src.references, src.messageId].filter(Boolean).join(' ');
+    return {
+      ...(src.messageId ? { inReplyTo: src.messageId } : {}),
+      ...(references ? { references } : {})
+    };
+  }
+
+  private async saveDraft(
+    mail: MailComposer.Options & { to: Array<string | Address>; cc: Array<string | Address>; subject: string }
+  ): Promise<SavedDraft> {
+    const drafts = this.assertAllowed(this.box.draftsFolder);
+    const node = new MailComposer(mail as MailComposer.Options).compile();
+    // A draft is where the Bcc list lives until the message is sent.
+    node.keepBcc = true;
     const raw: Buffer = await new Promise((resolve, reject) => {
-      composer.compile().build((err: Error | null, message: Buffer) => {
+      node.build((err: Error | null, message: Buffer) => {
         if (err) reject(err);
         else resolve(message);
       });
     });
-
     const uid = await this.appendCreating(drafts, raw, ['\\Draft']);
-    return { folder: drafts, uid, subject: params.subject };
+    const show = (list: Array<string | Address>) => list.map((a) => (typeof a === 'string' ? a : showAddress(a)));
+    return { folder: drafts, uid, to: show(mail.to), cc: show(mail.cc), subject: mail.subject };
   }
 
   // --- the IMAP half of send_draft ------------------------------------------
@@ -280,7 +499,7 @@ export class Mailbox {
    * already flagged \Deleted has been sent (or thrown away) and is refused, so
    * a retried call cannot send the same draft twice.
    */
-  async loadDraft(uid: number): Promise<{ folder: string; source: Buffer }> {
+  async loadDraft(uid: number): Promise<{ folder: string; source: Buffer; isDraft: boolean }> {
     const folder = this.assertAllowed(this.box.draftsFolder);
     return this.conn.withFolder(folder, true, async (client) => {
       const msg = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
@@ -290,7 +509,7 @@ export class Mailbox {
       if (msg.flags?.has('\\Deleted')) {
         throw new MailboxError(`Draft ${uid} in "${folder}" is marked deleted: it was already sent or discarded`);
       }
-      return { folder, source: msg.source };
+      return { folder, source: msg.source, isDraft: msg.flags?.has('\\Draft') ?? false };
     });
   }
 
@@ -344,8 +563,8 @@ export class Mailbox {
   }
 
   /**
-   * Takes a just-sent draft out of Drafts: the one place this server removes
-   * a message, and only after its copy is in Sent. UID EXPUNGE touches nothing
+   * Takes a draft out of Drafts once it was sent or replaced by a newer
+   * version: the one place this server removes a message. UID EXPUNGE touches nothing
    * but that UID; without UIDPLUS a plain EXPUNGE would also purge anything a
    * human had flagged \Deleted, so then the draft is only flagged, which is
    * still enough for loadDraft to refuse it.
@@ -632,24 +851,36 @@ export class Mailbox {
     };
   }
 
-  /** Attachment metadata read off the structure — no attachment bytes fetched. */
-  private collectAttachments(
-    node: any,
-    out: MessageDetail['attachments'] = []
-  ): MessageDetail['attachments'] {
+  /**
+   * Attachment metadata read off the structure — no attachment bytes fetched.
+   * Inline parts other than the body text are listed too, marked `inline`: some
+   * clients (Apple Mail) send real files that way. Inside an attached message
+   * only real attachments count; the rest belongs to that message's own body.
+   */
+  private collectAttachments(node: any, out: AttachmentInfo[] = [], embedded = false): AttachmentInfo[] {
     if (!node) return out;
-    if (node.disposition === 'attachment') {
+    const type = String(node.type ?? 'application/octet-stream').toLowerCase();
+    const filename = node.dispositionParameters?.filename ?? node.parameters?.name;
+    const attached = node.disposition === 'attachment';
+    const inline =
+      !attached && !embedded && !type.startsWith('multipart/') && (!/^text\/(plain|html)$/.test(type) || !!filename);
+    if (attached || inline) {
       const size = typeof node.size === 'number' ? node.size : 0;
       const encoding = String(node.encoding ?? '').toLowerCase();
       out.push({
-        filename: node.dispositionParameters?.filename ?? node.parameters?.name,
-        contentType: String(node.type ?? 'application/octet-stream'),
+        // A non-multipart message has no part number on its root; it is part 1.
+        part: node.part ?? '1',
+        filename,
+        contentType: type,
         // BODYSTRUCTURE reports encoded octets. base64 inflates by 4/3, and the
         // decoded size is the one a human recognises as the file size.
-        sizeBytes: encoding === 'base64' ? Math.floor((size * 3) / 4) : size
+        sizeBytes: encoding === 'base64' ? Math.floor((size * 3) / 4) : size,
+        ...(inline ? { inline: true as const } : {})
       });
     }
-    for (const child of node.childNodes ?? []) this.collectAttachments(child, out);
+    for (const child of node.childNodes ?? []) {
+      this.collectAttachments(child, out, embedded || type.startsWith('message/'));
+    }
     return out;
   }
 
