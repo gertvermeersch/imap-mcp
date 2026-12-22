@@ -624,7 +624,7 @@ try {
     address: ${AGENT.user}
     name: Smoke Agent
     passwordEnv: SMOKE_PW_AGENT
-    capabilities: [read, draft, move, send]
+    capabilities: [read, draft, move, attach, send]
     send:
       recipients: reply-only
       maxPerDay: 2
@@ -688,7 +688,7 @@ try {
       resource: MULTI
     })) au.searchParams.set(k, val);
     const page = await (await fetch(au)).text();
-    const granted = ['mail:read:personal', 'mail:read:agent', 'mail:draft:agent', 'mail:move:agent', 'mail:send:agent'];
+    const granted = ['mail:read:personal', 'mail:read:agent', 'mail:draft:agent', 'mail:move:agent', 'mail:attach:agent', 'mail:send:agent'];
     const consentPage = await (
       await fetch(`${MULTI_ORIGIN}/login`, {
         method: 'POST',
@@ -848,8 +848,18 @@ try {
 
     // --- daily cap (2) -----------------------------------------------------
     const secondUid = await draftFor({ to: [MAILBOX.user], in_reply_to_uid: question.uid });
-    const second = await mres('send_draft', { mailbox: 'agent', uid: secondUid });
-    check('a second reply goes out', second?.accepted?.length === 1, JSON.stringify(second));
+    const withFile = await mres('attach_to_draft', {
+      mailbox: 'agent', uid: secondUid, files: [{ filename: 'planning.csv', text: 'week;taak' }]
+    });
+    const second = await mres('send_draft', { mailbox: 'agent', uid: withFile?.uid });
+    check('a second reply goes out, with its attachment',
+      second?.accepted?.length === 1 && JSON.stringify(second.attachments) === '["planning.csv"]', JSON.stringify(second));
+    await sleep(1000);
+    const got = (await mres('search_messages', { mailbox: 'personal', folder: 'INBOX', subject: 'Re: Planning Q4' }))
+      ?.find((m) => m.hasAttachments);
+    const gotMsg = got && (await mres('get_message', { mailbox: 'personal', uid: got.uid }));
+    const gotFile = gotMsg && (await mres('get_attachment', { mailbox: 'personal', uid: got.uid, part: gotMsg.attachments[0].part }));
+    check('the recipient can open the attachment', gotFile?.text === 'week;taak', JSON.stringify(gotFile ?? gotMsg));
     const thirdUid = await draftFor({ to: [MAILBOX.user], in_reply_to_uid: question.uid });
     const third = await mcall('send_draft', { mailbox: 'agent', uid: thirdUid });
     check('the third in a day hits maxPerDay and sends nothing', errText(third).includes('limit is 2'), errText(third));

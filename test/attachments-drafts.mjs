@@ -1,5 +1,5 @@
 /**
- * get_attachment, reply_to_message and update_draft against a throwaway
+ * get_attachment, reply_to_message, update_draft and attach_to_draft against a throwaway
  * GreenMail server, called through the MCP server over an in-memory transport
  * (OAuth and HTTP are test/smoke.mjs's job). Uses its own container and ports,
  * so it can run at the same time as the smoke test.
@@ -109,7 +109,7 @@ try {
 
   const box = {
     id: 'me', address: ME, name: 'Me', imap: { ...server, user: ME, password: PASS },
-    draftsFolder: 'Drafts', sentFolder: 'Sent', allowedFolders: [], capabilities: ['read', 'draft']
+    draftsFolder: 'Drafts', sentFolder: 'Sent', allowedFolders: [], capabilities: ['read', 'draft', 'attach']
   };
   const cfg = { MAX_SEARCH_RESULTS: 50, MAX_BODY_CHARS: 1000, MAX_ATTACHMENT_BYTES: 50_000, mailboxes: [box] };
   conn = new ImapConnection(box.imap);
@@ -117,7 +117,7 @@ try {
     cfg, { id: 'op', mailboxes: [{ id: 'me', capabilities: box.capabilities }] },
     new Map([['me', new Mailbox(cfg, box, conn)]]), undefined
   );
-  let scopes = ['mail:read:me', 'mail:draft:me'];
+  let scopes = ['mail:read:me', 'mail:draft:me', 'mail:attach:me'];
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const send = clientSide.send.bind(clientSide);
   clientSide.send = (m, o) => send(m, { ...o, authInfo: { scopes } });
@@ -231,6 +231,69 @@ try {
   check('an embedded message is refused or kept, never merged',
     emb.error?.includes('embedded') || embAfter?.attachments.some((a) => a.contentType === 'message/rfc822'), emb);
   check('an empty change is an error', !!(await call('update_draft', { uid: h3.uid })).error);
+
+  console.log('\nattach_to_draft');
+  const fwd = await call('create_draft', { to: ['bob@k.test'], subject: 'Fwd: Offerte', body: 'Zie bijlage.' });
+  const partOf = (name) => msg.attachments.find((a) => a.filename === name).part;
+  const at = await call('attach_to_draft', { uid: fwd.uid, files: [
+    { from_uid: mail, part: partOf('offerte.pdf') },
+    { from_uid: mail, part: partOf('latin.csv'), filename: 'prijzen.csv' },
+    { filename: '../map/notitie.txt', text: 'Één regel' },
+    { filename: 'pixel.png', content_base64: PNG.toString('base64') }
+  ] });
+  const pa = await parsedAt('Drafts', at.uid);
+  const file = (p, name) => p?.attachments.find((a) => a.filename === name);
+  check('files from a message arrive byte for byte',
+    file(pa, 'offerte.pdf')?.content.equals(makePdf('Totaal 8500 EUR')) &&
+      file(pa, 'prijzen.csv')?.content.equals(Buffer.from('caf\xe9;1', 'latin1')), at);
+  check('text and base64 files arrive, without a path in the name',
+    file(pa, 'notitie.txt')?.content.toString() === 'Één regel' && file(pa, 'pixel.png')?.content.equals(PNG) &&
+      file(pa, 'pixel.png').contentType === 'image/png', pa?.attachments.map((a) => a.filename));
+  check('the draft itself is unchanged and replaced',
+    pa?.text.trim() === 'Zie bijlage.' && pa.subject === 'Fwd: Offerte' && pa.flags.has('\\Draft') &&
+      !(await parsedAt('Drafts', fwd.uid)) && at.attachments?.length === 4, at);
+  const atMsg = await call('get_message', { folder: 'Drafts', uid: at.uid });
+  const csvPart = atMsg.attachments?.find((a) => a.filename === 'prijzen.csv')?.part ?? '?';
+  check('the copied file keeps its charset',
+    (await call('get_attachment', { folder: 'Drafts', uid: at.uid, part: csvPart })).text === 'café;1');
+
+  const off = await call('update_draft', { uid: at.uid, remove_attachments: ['notitie.txt', 'pixel.png'] });
+  check('update_draft takes files off',
+    JSON.stringify(off.attachments) === '["offerte.pdf","prijzen.csv"]' && (await parsedAt('Drafts', off.uid))?.attachments.length === 2, off);
+  const gone = await call('update_draft', { uid: off.uid, remove_attachments: ['nope.txt'] });
+  check('an unknown name is an error that lists what is there', gone.error?.includes('offerte.pdf'), gone);
+
+  const outer = await put('INBOX', [
+    'From: a@k.test', `To: ${ME}`, 'Subject: fwd', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=b', '',
+    '--b', 'Content-Type: text/plain', '', 'zie', '--b', 'Content-Type: message/rfc822', '',
+    'From: z@k.test', 'Subject: inner', '', 'binnen', '--b--', ''
+  ].join('\r\n'));
+  const emlPart = (await call('get_message', { uid: outer })).attachments?.[0]?.part ?? '?';
+  const eml = await call('attach_to_draft', { uid: off.uid, files: [{ from_uid: outer, part: emlPart }] });
+  const eml2 = await call('update_draft', { uid: eml.uid, subject: 'Nog eens' });
+  const pe = await parsedAt('Drafts', eml2.uid);
+  check('an attached email survives attaching and a later edit',
+    pe?.attachments.length === 3 && pe.attachments.some((a) => a.content.toString().includes('binnen')) &&
+      pe.text.trim() === 'Zie bijlage.', [eml, eml2]);
+
+  const bad = async (files) => (await call('attach_to_draft', { uid: eml2.uid, files })).error ?? '';
+  const [two, noPart, noName, notB64, big] = [
+    await bad([{ filename: 'a.txt', text: 'x', from_uid: mail, part: '2' }]), await bad([{ from_uid: mail }]),
+    await bad([{ text: 'x' }]), await bad([{ filename: 'a.bin', content_base64: 'not base64!' }]),
+    await bad([{ filename: 'a.txt', text: 'x'.repeat(50_001) }])
+  ];
+  check('ambiguous, incomplete, corrupt and oversized files are refused',
+    two.includes('exactly one') && noPart.includes('needs part') && noName.includes('needs a filename') &&
+      notB64.includes('not valid base64') && big.includes('limit'), [two, noPart, noName, notB64, big]);
+  check('...and leave the draft alone', (await parsedAt('Drafts', eml2.uid))?.attachments.length === 3);
+  check('real mail filed in Drafts gets no attachments',
+    (await call('attach_to_draft', { uid: filed, files: [{ filename: 'a.txt', text: 'x' }] })).error?.includes('not flagged'));
+
+  const attachOne = { uid: eml2.uid, files: [{ filename: 'a.txt', text: 'x' }] };
+  scopes = ['mail:read:me', 'mail:draft:me'];
+  check('attaching needs its own scope', (await call('attach_to_draft', attachOne)).error?.includes('mail:attach:me'));
+  scopes = ['mail:read:me', 'mail:attach:me'];
+  check('...and the draft scope', (await call('attach_to_draft', attachOne)).error?.includes('mail:draft:me'));
 
   scopes = ['mail:read:me'];
   check('without the draft scope both writes are refused',

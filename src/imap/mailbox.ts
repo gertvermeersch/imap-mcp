@@ -50,6 +50,16 @@ export interface SavedDraft {
   subject: string;
 }
 
+export interface UpdatedDraft extends SavedDraft {
+  bcc: string[];
+  /** Names of every file on the draft now. */
+  attachments: string[];
+  replacedUid: number;
+  warnings?: string[];
+}
+
+type MailAttachment = NonNullable<MailComposer.Options['attachments']>[number];
+
 /** A text part chosen out of BODYSTRUCTURE, addressed by its IMAP part number. */
 interface TextPart {
   part: string;
@@ -64,7 +74,20 @@ interface RenderedBody {
   attachments?: MessageDetail['attachments'];
 }
 
+/** A file to put on a draft: one from a message in the same mailbox, or new content. */
+export type DraftFile =
+  | { from: { folder: string; uid: number; part: string }; filename?: string }
+  | { filename: string; content: Buffer };
+
+/** About 25 MB once base64-encoded, which is where most mail servers stop. */
+const MAX_DRAFT_FILES_BYTES = 18 * 1024 * 1024;
+
 export class MailboxError extends Error {}
+
+/** A bare file name: no path, no control characters. */
+function cleanFilename(name: string): string {
+  return name.replace(/^.*[\\/]/, '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+}
 
 function addressText(a: unknown): string | undefined {
   if (!a) return undefined;
@@ -241,12 +264,27 @@ export class Mailbox {
     uid: number,
     part: string
   ): Promise<{ info: AttachmentInfo; bytes: Buffer; content: ReadableAttachment }> {
+    const { info, bytes, charset } = await this.downloadAttachment(folder0, uid, part);
+    // Outside the folder lock: a slow PDF must not hold up the mailbox.
+    try {
+      return { info, bytes, content: await readAttachment(bytes, { ...info, charset }) };
+    } catch (err) {
+      if (err instanceof UnreadableAttachment) throw new MailboxError(`${info.filename ?? part}: ${err.message}`);
+      throw err;
+    }
+  }
+
+  private async downloadAttachment(
+    folder0: string,
+    uid: number,
+    part: string
+  ): Promise<{ info: AttachmentInfo; bytes: Buffer; charset: string | undefined }> {
     const folder = this.assertAllowed(folder0);
     const max = this.cfg.MAX_ATTACHMENT_BYTES;
     const tooLarge = (size: string) =>
       new MailboxError(`Attachment ${part} is ${size} bytes; the limit is ${max} (MAX_ATTACHMENT_BYTES)`);
 
-    const { info, bytes, charset } = await this.conn.withFolder(folder, true, async (client) => {
+    return this.conn.withFolder(folder, true, async (client) => {
       const msg = await client.fetchOne(String(uid), { uid: true, bodyStructure: true }, { uid: true });
       if (!msg) throw new MailboxError(`No message with UID ${uid} in "${folder}"`);
       const all = this.collectAttachments(msg.bodyStructure);
@@ -269,13 +307,46 @@ export class Mailbox {
       if (bytes.length > max) throw tooLarge(`over ${max}`);
       return { info: { ...info, sizeBytes: bytes.length }, bytes, charset: meta?.charset };
     });
+  }
 
-    // Outside the folder lock: a slow PDF must not hold up the mailbox.
-    try {
-      return { info, bytes, content: await readAttachment(bytes, { ...info, charset }) };
-    } catch (err) {
-      if (err instanceof UnreadableAttachment) throw new MailboxError(`${info.filename ?? part}: ${err.message}`);
-      throw err;
+  /**
+   * Puts files on a draft. A file from another message has to come from this
+   * mailbox: a connection with several must not carry data between them.
+   */
+  async attachToDraft(uid: number, files: DraftFile[]): Promise<UpdatedDraft> {
+    const max = this.cfg.MAX_ATTACHMENT_BYTES;
+    const add: MailAttachment[] = [];
+    let total = 0;
+    for (const f of files) {
+      if ('from' in f) {
+        const { info, bytes, charset } = await this.downloadAttachment(f.from.folder, f.from.uid, f.from.part);
+        const fallback = info.contentType === 'message/rfc822' ? 'message.eml' : 'attachment';
+        add.push({
+          filename: cleanFilename(f.filename ?? info.filename ?? '') || fallback,
+          content: bytes,
+          contentType: charset ? `${info.contentType}; charset=${charset}` : info.contentType,
+          contentDisposition: 'attachment'
+        });
+        total += bytes.length;
+      } else {
+        const filename = cleanFilename(f.filename);
+        if (!filename) throw new MailboxError(`"${f.filename}" is not a usable file name`);
+        if (f.content.length > max) {
+          throw new MailboxError(`${filename} is ${f.content.length} bytes; the limit is ${max} (MAX_ATTACHMENT_BYTES)`);
+        }
+        // The content type follows from the extension.
+        add.push({ filename, content: f.content, contentDisposition: 'attachment' });
+        total += f.content.length;
+      }
+      this.checkDraftSize(total);
+    }
+    return this.updateDraft({ uid, addFiles: add });
+  }
+
+  private checkDraftSize(bytes: number): void {
+    const limit = Math.max(MAX_DRAFT_FILES_BYTES, this.cfg.MAX_ATTACHMENT_BYTES);
+    if (bytes > limit) {
+      throw new MailboxError(`The attachments would total ${bytes} bytes; a draft can carry at most ${limit}. Nothing was changed.`);
     }
   }
 
@@ -389,9 +460,13 @@ export class Mailbox {
     cc?: string[];
     subject?: string;
     body?: string;
-  }): Promise<SavedDraft & { bcc: string[]; attachments: string[]; replacedUid: number; warnings?: string[] }> {
-    if ([params.to, params.cc, params.subject, params.body].every((v) => v === undefined)) {
-      throw new MailboxError('Nothing to change: pass to, cc, subject and/or body.');
+    /** File names, as get_message and this method's result list them. */
+    removeAttachments?: string[];
+    addFiles?: MailAttachment[];
+  }): Promise<UpdatedDraft> {
+    const { uid: _uid, ...changes } = params;
+    if (Object.values(changes).every((v) => v === undefined)) {
+      throw new MailboxError('Nothing to change: pass to, cc, subject, body and/or remove_attachments.');
     }
     const { folder, source, isDraft } = await this.loadDraft(params.uid);
     // Real mail can be filed in the Drafts folder too, and replacing deletes.
@@ -412,6 +487,21 @@ export class Mailbox {
     const embeds = /^content-type:\s*message\//im.test(source.toString('latin1'));
     if (embeds && !old.attachments.some((a) => a.contentType.startsWith('message/'))) {
       throw new MailboxError(`Draft ${params.uid} has another message embedded in it; edit it in a mail client`);
+    }
+
+    const nameOf = (a: { filename?: string; contentType: string }) => a.filename ?? a.contentType;
+    const remove = new Set(params.removeAttachments ?? []);
+    const names = old.attachments.map(nameOf);
+    const missing = [...remove].filter((n) => !names.includes(n));
+    if (missing.length > 0) {
+      throw new MailboxError(
+        `Draft ${params.uid} has no attachment named ${missing.join(', ')}. It has: ${names.join(', ') || 'none'}`
+      );
+    }
+    const kept = old.attachments.filter((a) => !remove.has(nameOf(a)));
+    const added = params.addFiles ?? [];
+    if (added.length > 0) {
+      this.checkDraftSize([...kept, ...added].reduce((sum, a) => sum + (a.content as Buffer).length, 0));
     }
 
     const newBody = params.body !== undefined;
@@ -435,7 +525,7 @@ export class Mailbox {
       ...(!newBody && old.html ? { html: old.html } : {}),
       ...(old.inReplyTo ? { inReplyTo: old.inReplyTo } : {}),
       ...(references ? { references } : {}),
-      attachments: old.attachments.map((a) => {
+      attachments: [...kept.map((a): MailAttachment => {
         const charset = (a.headers?.get('content-type') as { params?: { charset?: string } } | undefined)?.params?.charset;
         // Without the HTML that showed it, an embedded image becomes a plain attachment.
         const embedded = !newBody && a.cid;
@@ -446,7 +536,7 @@ export class Mailbox {
           contentDisposition: embedded && a.contentDisposition === 'inline' ? 'inline' : 'attachment',
           ...(embedded ? { cid: a.cid } : {})
         };
-      })
+      }), ...added]
     });
 
     // The new version is saved. Failing now would invite a retry and a third
@@ -459,7 +549,7 @@ export class Mailbox {
     return {
       ...saved,
       bcc: bcc.map(showAddress),
-      attachments: old.attachments.map((a) => a.filename ?? a.contentType),
+      attachments: [...kept.map(nameOf), ...added.map((a) => String(a.filename))],
       replacedUid: params.uid,
       ...(warnings.length > 0 ? { warnings } : {})
     };

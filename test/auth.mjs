@@ -625,7 +625,7 @@ mailboxes:
     address: agent@example.test
     name: Example Agent
     passwordEnv: PW_AGENT
-    capabilities: [read, draft, send]
+    capabilities: [read, draft, attach, send]
     send:
       recipients: reply-only
       maxPerDay: 2
@@ -651,7 +651,7 @@ async function multiMailbox() {
     const expected = [
       'mail:read:personal', 'mail:draft:personal', 'mail:mark:personal', 'mail:move:personal',
       'mail:read:info', 'mail:draft:info',
-      'mail:read:agent', 'mail:draft:agent', 'mail:send:agent'
+      'mail:read:agent', 'mail:draft:agent', 'mail:attach:agent', 'mail:send:agent'
     ];
     check(
       'metadata advertises each mailbox\'s own capabilities',
@@ -667,9 +667,9 @@ async function multiMailbox() {
       )
     );
     check(
-      'send starts unticked; everything else starts ticked',
-      all.html.includes('value="mail:send:agent">') &&
-        expected.filter((s) => !s.startsWith('mail:send')).every((s) => all.html.includes(`value="${s}" checked`))
+      'send and attach start unticked; everything else starts ticked',
+      all.html.includes('value="mail:send:agent">') && all.html.includes('value="mail:attach:agent">') &&
+        expected.filter((s) => !/^mail:(send|attach)/.test(s)).every((s) => all.html.includes(`value="${s}" checked`))
     );
     check('consent page says sending is drafts-only', all.html.includes('already in Drafts'));
 
@@ -1016,6 +1016,16 @@ async function badConfig() {
       '"send" with Sent outside the folder allowlist stops startup',
       hiddenSent.status !== 0 && hiddenSent.stderr.includes('"Sent"'),
       hiddenSent.stderr.slice(-200)
+    );
+
+    const attachOnly = await run(
+      'mailboxes:\n  a:\n    address: a@example.test\n    passwordEnv: PW_A\n    capabilities: [read, attach]\n',
+      { PW_A: 'x' }
+    );
+    check(
+      '"attach" without "draft" stops startup',
+      attachOnly.status !== 0 && attachOnly.stderr.includes('"attach" needs "draft"'),
+      attachOnly.stderr.slice(-200)
     );
 
     const box = 'mailboxes:\n  a:\n    address: a@example.test\n    passwordEnv: PW_A\n    capabilities: [read, draft]\n';

@@ -38,6 +38,8 @@ mailboxes:
     # Optional allowlist; omit for every folder (or the ALLOWED_FOLDERS default).
     folders: [INBOX, Sent, Drafts, Archive]
     # read is always included. No "send": Claude can only draft as you.
+    # Add "attach" (needs draft) to let Claude put files on drafts, including
+    # attachments of other messages in this mailbox.
     capabilities: [read, draft, mark, move]
 
   info:

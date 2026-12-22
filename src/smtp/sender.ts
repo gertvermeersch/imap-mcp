@@ -15,6 +15,8 @@ export interface SendResult {
   cc: string[];
   bcc: string[];
   subject: string;
+  /** Names of the files that went out with it. */
+  attachments: string[];
   accepted: string[];
   rejected: string[];
   sentFolder: string | undefined;
@@ -164,9 +166,10 @@ export class DraftSender {
       raw: outgoing
     });
     const subject = parsed.subject ?? '';
+    const attachments = parsed.attachments.map((a) => a.filename ?? a.contentType);
     await this.log.record({ mailbox: box.id, user, at: now.getTime(), messageId, recipients, subject });
     console.log(
-      `[send] mailbox=${box.id} user=${user} draft=${uid} message-id=${messageId} to=${recipients.join(',')} subject=${JSON.stringify(subject)}`
+      `[send] mailbox=${box.id} user=${user} draft=${uid} message-id=${messageId} to=${recipients.join(',')} subject=${JSON.stringify(subject)} attachments=${JSON.stringify(attachments)}`
     );
 
     // The message is out. Nothing below may throw, or a retry would look like
@@ -195,6 +198,7 @@ export class DraftSender {
       cc,
       bcc,
       subject,
+      attachments,
       accepted: (info.accepted ?? []).map(str),
       rejected: (info.rejected ?? []).map(str),
       sentFolder,

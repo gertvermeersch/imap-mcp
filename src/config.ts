@@ -129,6 +129,14 @@ const schema = z.object({
     .default('true')
     .transform((v) => v !== 'false'),
   /**
+   * Kill switch for attach_to_draft, which only exists for mailboxes whose
+   * entry in MAILBOXES_CONFIG lists "attach"; false removes it everywhere.
+   */
+  ENABLE_ATTACH: z
+    .string()
+    .default('true')
+    .transform((v) => v !== 'false'),
+  /**
    * Kill switch for send_draft. Sending is only ever possible for mailboxes
    * whose entry in MAILBOXES_CONFIG lists "send"; false removes it everywhere.
    */
@@ -141,7 +149,7 @@ const schema = z.object({
 type EnvConfig = z.infer<typeof schema>;
 
 /** What a token can be allowed to do with one mailbox. */
-export const CAPABILITIES = ['read', 'draft', 'mark', 'move', 'send'] as const;
+export const CAPABILITIES = ['read', 'draft', 'mark', 'move', 'attach', 'send'] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 export interface ServerSettings {
@@ -282,6 +290,8 @@ function enabledCapabilities(env: EnvConfig, wanted: Iterable<Capability>): Capa
     draft: env.ENABLE_DRAFTS,
     mark: env.ENABLE_MARKING,
     move: env.ENABLE_MOVE,
+    // Attaching rewrites a draft, so it goes when drafting does.
+    attach: env.ENABLE_ATTACH && env.ENABLE_DRAFTS,
     send: env.ENABLE_SEND
   };
   const set = new Set<Capability>(['read', ...wanted]);
@@ -330,6 +340,9 @@ function mailboxesFromFile(env: EnvConfig, file: MailboxFile, path: string): Mai
     if (!password) problems.push(`  ${id}: environment variable ${m.passwordEnv} is not set`);
 
     const capabilities = enabledCapabilities(env, m.capabilities);
+    if (m.capabilities.includes('attach') && !m.capabilities.includes('draft')) {
+      problems.push(`  ${id}: "attach" needs "draft" in its capabilities`);
+    }
     const draftsFolder = m.draftsFolder ?? env.IMAP_DRAFTS_FOLDER;
     const sentFolder = m.sentFolder ?? env.IMAP_SENT_FOLDER;
     const allowedFolders = m.folders ?? env.ALLOWED_FOLDERS;
@@ -445,6 +458,9 @@ function usersFromFile(
       const declared = new Set(['read', ...file.mailboxes[mailboxId]!.capabilities]);
       for (const c of caps) {
         if (!declared.has(c)) problems.push(`  users.${id}: mailbox "${mailboxId}" does not offer "${c}"`);
+      }
+      if (caps.includes('attach') && !caps.includes('draft')) {
+        problems.push(`  users.${id}: "attach" on mailbox "${mailboxId}" needs "draft" too`);
       }
       const set = new Set<Capability>(['read', ...caps]);
       return [{ id: mailboxId, capabilities: mailbox.capabilities.filter((c) => set.has(c)) }];

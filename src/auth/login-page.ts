@@ -15,6 +15,7 @@ const CAPABILITY_LABELS: Record<Capability, string> = {
   draft: 'Save drafts',
   mark: 'Mark messages read/unread and flag or unflag them',
   move: 'Move messages between folders',
+  attach: 'Attach files to drafts, including files from other messages in this mailbox',
   send: 'Send messages that are in Drafts: real email, from this address'
 };
 
@@ -50,8 +51,8 @@ export function renderConsentPage(opts: {
   mailboxes: Array<{ id: string; address: string }>;
   error?: string;
 }): string {
-  // One group per mailbox. Everything is ticked by default except send, which
-  // the user has to choose deliberately. Writes are only granted together
+  // One group per mailbox. Everything is ticked by default except send and
+  // attach, which can carry data out and have to be chosen deliberately. Writes are only granted together
   // with read on the same mailbox; the provider enforces that, not this form.
   const groups = opts.mailboxes
     .map((m) => {
@@ -59,8 +60,8 @@ export function renderConsentPage(opts: {
         .filter((s) => parseScope(s)?.mailbox === m.id)
         .map((s) => {
           const cap = parseScope(s)!.capability;
-          const send = cap === 'send';
-          return `<label class="scope${send ? ' send' : ''}"><input type="checkbox" name="scope" value="${escapeHtml(s)}"${send ? '' : ' checked'}>
+          const deliberate = cap === 'send' || cap === 'attach';
+          return `<label class="scope${deliberate ? ' send' : ''}"><input type="checkbox" name="scope" value="${escapeHtml(s)}"${deliberate ? '' : ' checked'}>
         <span>${escapeHtml(CAPABILITY_LABELS[cap])} <code>${escapeHtml(s)}</code></span></label>`;
         });
       if (items.length === 0) return '';
@@ -83,8 +84,8 @@ export function renderConsentPage(opts: {
     </form>
     <p class="mailbox">${
       canSend
-        ? 'It can only send a message that is already in Drafts, from a mailbox ticked for sending. Apart from removing a draft once it is sent, it never deletes.'
-        : 'It can never send or permanently delete.'
+        ? 'It can only send a message that is already in Drafts, from a mailbox ticked for sending. Apart from removing a draft once it is sent or replaced by an edited version, it never deletes.'
+        : 'It can never send. Apart from replacing a draft with an edited version, it never deletes.'
     }</p>`);
 }
 

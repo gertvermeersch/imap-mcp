@@ -21,14 +21,15 @@ Every tool except `list_mailboxes` takes a `mailbox` id. With one mailbox config
 | `get_attachment` | Reads one attachment: text files, the text of PDFs, and PNG/JPEG/GIF/WebP images |
 | `get_thread` | Conversation summaries in the selected folder, capped at `MAX_SEARCH_RESULTS`, threaded on `Message-ID`/`References` |
 | `reply_to_message` | Saves a reply to Drafts with recipients, subject, threading and quote filled in; optional reply-all (`mail:draft`) |
-| `update_draft` | Changes the recipients, subject or text of a draft, keeping the rest (`mail:draft`) |
+| `update_draft` | Changes the recipients, subject or text of a draft or takes attachments off, keeping the rest (`mail:draft`) |
 | `create_draft` | Composes and saves to Drafts, optionally threaded onto a reply (`mail:draft`) |
+| `attach_to_draft` | Adds files to a draft: attachments of other messages in the same mailbox, or new text/base64 content (`mail:attach`) |
 | `mark_messages` | Marks messages read/unread and flags/unflags them; reports the resulting state (`mail:mark`) |
 | `move_messages` | Moves messages to another existing folder; reports old → new UIDs (`mail:move`) |
 | `send_draft` | Sends a message that is already in that mailbox's Drafts folder, then files it in Sent (`mail:send`) |
 
 **Sending only ever happens through `send_draft`**, and only for mailboxes whose entry in `mailboxes.yml` lists `send` (see [Sending](#sending)). There is no tool that composes and sends in one step. Claude writes the message with `create_draft` or `reply_to_message`, and it sits in Drafts where a human can read, edit or delete it. `send_draft` then sends whatever is in Drafts at that moment.
-Nothing is permanently removed, with one exception: a draft that was sent, or that `update_draft` replaced. Once a draft has been sent, `send_draft` attempts to file it in Sent and remove it from Drafts (cleanup is attempted even if filing fails). It removes the draft with `UID EXPUNGE`, which touches only that UID. On a server without UIDPLUS it only flags the draft `\Deleted` and never expunges. `update_draft` removes the old version the same way, only after the new one is saved, and only if the message carries the `\Draft` flag. No other tool issues `EXPUNGE` or a delete. Moving a message into a Trash folder is still a move, so keep Trash out of the folder allowlist if that is a concern. Reading a message takes a read-only mailbox lock, so triage never marks anything `\Seen`. `mark_messages` changes read/flag state; sending also sets flags when filing and retiring a draft. Only `mark_messages`, `move_messages`, `update_draft` and `send_draft` take a read-write lock.
+Nothing is permanently removed, with one exception: a draft that was sent, or that `update_draft` replaced. Once a draft has been sent, `send_draft` attempts to file it in Sent and remove it from Drafts (cleanup is attempted even if filing fails). It removes the draft with `UID EXPUNGE`, which touches only that UID. On a server without UIDPLUS it only flags the draft `\Deleted` and never expunges. `update_draft` removes the old version the same way, only after the new one is saved, and only if the message carries the `\Draft` flag. No other tool issues `EXPUNGE` or a delete. Moving a message into a Trash folder is still a move, so keep Trash out of the folder allowlist if that is a concern. Reading a message takes a read-only mailbox lock, so triage never marks anything `\Seen`. `mark_messages` changes read/flag state; sending also sets flags when filing and retiring a draft. Only `mark_messages`, `move_messages`, `update_draft`, `attach_to_draft` and `send_draft` take a read-write lock.
 
 Both batch tools take at most `MAX_SEARCH_RESULTS` UIDs per call. UIDs that don't exist are returned in `notFound` instead of failing the batch. `move_messages` needs both folders to be allowed, and the destination must already exist — it will not create one. UIDs change on a move; the new UID is reported when the server supports UIDPLUS.
 
@@ -36,12 +37,14 @@ Both batch tools take at most `MAX_SEARCH_RESULTS` UIDs per call. UIDs that don'
 
 `update_draft` saves a new version and removes the old one, because IMAP messages can't be edited; the UID changes. Attachments, Bcc and threading carry over. An HTML body is kept unless the text is replaced, in which case the draft becomes plain text and the result says so. Signed or encrypted drafts, and drafts with another message embedded inline, are refused.
 
+`attach_to_draft` works the same way and exists only for mailboxes that list `attach`, which needs `draft` as well. It is separate because attachments can carry data out: a malicious mail could try to talk the model into sending someone a file from another message. Files are never copied between mailboxes. New content is limited to about 3 MB per call by the 4 MB request limit; a copied attachment to `MAX_ATTACHMENT_BYTES`; everything on one draft to 18 MB, about 25 MB as encoded mail. `send_draft` lists the files that went out in its result and in the log.
+
 Switches that tighten it further:
 
 - `ALLOWED_FOLDERS` (or `folders:` per mailbox): an allowlist. Anything not listed is invisible to every tool, including as a move destination.
-- `capabilities:` per mailbox in `mailboxes.yml`: which of `read`, `draft`, `mark`, `move`, `send` that mailbox offers at all.
-- `ENABLE_DRAFTS=false`, `ENABLE_MARKING=false`, `ENABLE_MOVE=false`, `ENABLE_SEND=false`: global kill switches. Each one drops its tool and its scopes on every mailbox, whatever the config file says.
-- All four false makes the server strictly read-only. With the current config validator, disabling send also requires removing any per-mailbox `send:` sections; otherwise startup fails.
+- `capabilities:` per mailbox in `mailboxes.yml`: which of `read`, `draft`, `mark`, `move`, `attach`, `send` that mailbox offers at all.
+- `ENABLE_DRAFTS=false`, `ENABLE_MARKING=false`, `ENABLE_MOVE=false`, `ENABLE_ATTACH=false`, `ENABLE_SEND=false`: global kill switches. Each one drops its tools and its scopes on every mailbox, whatever the config file says.
+- All five false makes the server strictly read-only. With the current config validator, disabling send also requires removing any per-mailbox `send:` sections; otherwise startup fails.
 
 ## Security model
 
@@ -51,7 +54,7 @@ Switches that tighten it further:
 - **Users only see their own mailboxes.** Every token names the user it was issued to. The tools, their `mailbox` arguments, the server instructions and `list_mailboxes` are built per request from that user's mailboxes, so another user's mailbox doesn't show up at all. Every request also trims the token's scopes to what its user may grant *now*. Taking a mailbox away from someone in `mailboxes.yml` therefore takes effect at the next restart, and a removed user's tokens stop working.
 - **Refresh token rotation**, single-use authorization codes (60s), `iss` in the callback per RFC 9207.
 - **Scopes are per mailbox, and enforced, not just advertised.** A scope names a capability and a mailbox, e.g. `mail:read:personal`, `mail:move:info` or `mail:send:agent`. Every tool call checks read on the mailbox it names, and a write also checks that write on the same mailbox. The scopes are independent: a token that can mark cannot move, and a grant on `info` says nothing about `personal`. The endpoint itself only requires read on at least one mailbox.
-- **The user picks after sign-in.** Signing in comes first, and the sign-in page names no mailbox. Only then does the consent page show a checkbox per requested scope, grouped under each of *that user's* mailboxes. The consent form gets a fresh request id that only the browser that signed in knows. Everything starts ticked except send, which has to be ticked deliberately. The user can narrow a grant, never widen it. A write on a mailbox is only granted together with read on that mailbox. Unticking every read brings the consent page back with an error, so one can be ticked. The token response reports the narrower `scope`. A capability a mailbox doesn't have, or that an `ENABLE_*` switch turned off, is not advertised or grantable at all.
+- **The user picks after sign-in.** Signing in comes first, and the sign-in page names no mailbox. Only then does the consent page show a checkbox per requested scope, grouped under each of *that user's* mailboxes. The consent form gets a fresh request id that only the browser that signed in knows. Everything starts ticked except send and attach, which have to be ticked deliberately. The user can narrow a grant, never widen it. A write on a mailbox is only granted together with read on that mailbox. Unticking every read brings the consent page back with an error, so one can be ticked. The token response reports the narrower `scope`. A capability a mailbox doesn't have, or that an `ENABLE_*` switch turned off, is not advertised or grantable at all.
 - **Upgrading keeps old connectors working.** Tokens and refresh tokens issued before scopes named a mailbox (`mail:read`, `mail:draft`, ...) are read as applying to the first mailbox, which is the one they were granted on. A client that still *requests* an unqualified `mail:read` is offered read on every mailbox. Re-authorize the connector to pick up other mailboxes or send.
 - **Sign-in throttling.** Five wrong passwords burn the authorization request, so further guesses cost a fresh `/authorize` round trip. Five failures from one address — or twenty across all addresses — lock the login form for 15 minutes with a `429` and a `Retry-After`. The counters are in memory and reset on restart.
 - Mailbox passwords live only in the container env. `mailboxes.yml` names the variable and never holds the password. They are never returned by a tool, never rendered in the login page, and never leave the server.
@@ -213,7 +216,7 @@ npm run build
 GREENMAIL_JAR=/tmp/greenmail.jar node test/smoke.mjs
 ```
 
-72 checks; all should pass.
+73 checks; all should pass.
 
 `test/auth.mjs` covers scope enforcement (including the mark and move scopes, per-mailbox scopes, legacy tokens and the two-step sign-in and scope picker), users (each sees and can grant only their own mailboxes, forged consent, stale and orphaned tokens, refresh), `mailboxes.yml` validation and login throttling. It needs neither Java nor an IMAP server — every path it asserts is refused before the mailbox is reached — so it is the quick one to run after touching `src/auth/`:
 
@@ -221,15 +224,15 @@ GREENMAIL_JAR=/tmp/greenmail.jar node test/smoke.mjs
 npm run build && npm run test:auth
 ```
 
-93 checks; all should pass.
+94 checks; all should pass.
 
-`test/attachments-drafts.mjs` runs `get_attachment`, `reply_to_message` and `update_draft` against its own GreenMail on port 3943, so it can run alongside the smoke test. It needs Docker or `GREENMAIL_JAR` too:
+`test/attachments-drafts.mjs` runs `get_attachment`, `reply_to_message`, `update_draft` and `attach_to_draft` against its own GreenMail on port 3943, so it can run alongside the smoke test. It needs Docker or `GREENMAIL_JAR` too:
 
 ```bash
 npm run build && npm run test:drafts
 ```
 
-29 checks; all should pass.
+41 checks; all should pass.
 
 `test/body-parts.mjs` unit-tests the reply rules (recipients, subject, quoting) and the structure walks behind `get_message` — which body part to render, which nodes are attachments, and how `References` is parsed — against BODYSTRUCTURE fixtures. No server at all:
 
