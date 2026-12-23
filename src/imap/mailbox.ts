@@ -770,20 +770,27 @@ export class Mailbox {
     return this.box.name ? { name: this.box.name, address: this.box.address } : this.box.address;
   }
 
-  /** APPENDs a message, creating the folder first if the server says it is missing. */
+  /**
+   * APPENDs a message, creating the folder first if the server says it is missing.
+   *
+   * The folder is opened read-write around the APPEND because imapflow drops
+   * every flag the *selected* folder does not allow, whatever the destination.
+   * After a read that is an EXAMINEd folder, which on Dovecot allows none, so
+   * drafts were saved without \Draft.
+   */
   private async appendCreating(folder: string, raw: Buffer, flags: string[]): Promise<number | undefined> {
-    const res = await this.conn.withClient(async (client) => {
-      try {
-        return await client.append(folder, raw, flags, new Date());
-      } catch (err) {
-        // RFC 3501: a TRYCREATE response code means "that mailbox does not
-        // exist, create it and retry". Mailcow ships Drafts and Sent, but a
-        // renamed or localised one would otherwise fail here for good.
-        if (!this.isTryCreate(err)) throw err;
-        await client.mailboxCreate(folder);
-        return client.append(folder, raw, flags, new Date());
-      }
-    });
+    const append = () =>
+      this.conn.withFolder(folder, false, (client) => client.append(folder, raw, flags, new Date()));
+    let res;
+    try {
+      res = await append();
+    } catch (err) {
+      // Mailcow ships Drafts and Sent, but a renamed or localised one would
+      // otherwise fail here for good.
+      if (!(err as { mailboxMissing?: boolean }).mailboxMissing && !this.isTryCreate(err)) throw err;
+      await this.conn.withClient((client) => client.mailboxCreate(folder));
+      res = await append();
+    }
     if (res === false) {
       throw new MailboxError(`The server rejected the APPEND to "${folder}"`);
     }
